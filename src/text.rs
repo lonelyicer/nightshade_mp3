@@ -1,7 +1,7 @@
 use crate::{
     charset::{encode_fixed, supported_text},
     clock::{EMPTY_PROGRESS, format_progress},
-    model::MediaState,
+    model::{MediaState, TIME_CELLS},
 };
 
 use std::time::{Duration, Instant};
@@ -55,7 +55,7 @@ impl TextComposer {
     }
 
     pub fn buffer_length(&self) -> usize {
-        self.width * 2
+        self.width + TIME_CELLS
     }
 
     pub fn compose(&mut self, media: &MediaState, separator: &str, now: Instant) -> DisplayFrame {
@@ -77,16 +77,11 @@ impl TextComposer {
             EMPTY_PROGRESS.to_owned()
         };
 
-        let progress = fit_text(&progress, self.width);
-
-        let mut unified = String::with_capacity(self.width * 2);
-
-        unified.push_str(&title);
-        unified.push_str(&progress);
+        let mut characters = encode_fixed(&title, self.width);
+        characters.extend(encode_fixed(&progress, TIME_CELLS));
 
         DisplayFrame {
-            characters: encode_fixed(&unified, self.width * 2),
-
+            characters,
             title_offset,
         }
     }
@@ -107,12 +102,6 @@ impl TextComposer {
 
     fn rebuild_title_ring(&mut self) {
         self.title_ring = self.source_text.chars().collect();
-
-        if self.title_ring.is_empty() {
-            self.title_ring = vec![' '; self.width];
-
-            return;
-        }
 
         if self.title_ring.len() > self.width {
             self.title_ring
@@ -136,7 +125,7 @@ impl TextComposer {
 
     fn render_title(&self, offset: usize) -> String {
         if self.title_ring.len() <= self.width {
-            return fit_chars(&self.title_ring, self.width);
+            return self.title_ring.iter().collect();
         }
 
         (0..self.width)
@@ -147,22 +136,4 @@ impl TextComposer {
             })
             .collect()
     }
-}
-
-fn fit_text(text: &str, width: usize) -> String {
-    let characters = text.chars().collect::<Vec<_>>();
-
-    fit_chars(&characters, width)
-}
-
-fn fit_chars(characters: &[char], width: usize) -> String {
-    let mut output = characters.iter().take(width).copied().collect::<String>();
-
-    let length = output.chars().count();
-
-    if length < width {
-        output.push_str(&" ".repeat(width - length));
-    }
-
-    output
 }

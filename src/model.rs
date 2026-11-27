@@ -2,7 +2,11 @@ use serde::{Deserialize, Serialize};
 
 use std::time::Instant;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub const TITLE_CELLS: usize = 24;
+pub const TIME_CELLS: usize = 14;
+pub const FRAME_CELLS: usize = TITLE_CELLS + TIME_CELLS;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub osc: OscConfig,
@@ -11,14 +15,9 @@ pub struct AppConfig {
     pub parameters: ParameterConfig,
 }
 
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            osc: OscConfig::default(),
-            oscquery: OscQueryConfig::default(),
-            text: TextConfig::default(),
-            parameters: ParameterConfig::default(),
-        }
+impl AppConfig {
+    pub fn discovery_enabled(&self) -> bool {
+        self.osc.auto_discover && self.oscquery.enabled
     }
 }
 
@@ -69,9 +68,9 @@ pub struct TextConfig {
 impl Default for TextConfig {
     fn default() -> Self {
         Self {
-            width: 14,
-            write_step_ms: 250,
-            scroll_interval_ms: 2000,
+            width: TITLE_CELLS,
+            write_step_ms: 150,
+            scroll_interval_ms: 10000,
             full_refresh_seconds: 60,
             title_gap: 5,
             separator: " - ".to_owned(),

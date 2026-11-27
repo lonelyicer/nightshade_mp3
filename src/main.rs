@@ -4,6 +4,7 @@ mod charset;
 mod clock;
 mod command;
 mod config;
+mod display;
 mod error;
 mod icon;
 mod instance;
@@ -36,7 +37,7 @@ fn main() -> AppResult<()> {
         InstanceState::Primary(instance) => instance,
 
         InstanceState::AlreadyRunning => {
-            tracing::info!("Another Nightshade MP3 instance is already running");
+            tracing::info!("Another Acacia MP3 instance is already running");
 
             return Ok(());
         }
@@ -72,7 +73,7 @@ fn settings_mode() -> bool {
 
 fn initialize_logging() {
     let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("nightshade_mp3=info"));
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("acacia_mp3=info"));
 
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }

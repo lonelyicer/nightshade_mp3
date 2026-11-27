@@ -1,5 +1,5 @@
 use crate::{
-    config::ConfigManager,
+    config::ConfigFile,
     error::{AppError, AppResult},
     model::AppConfig,
 };
@@ -17,13 +17,14 @@ pub fn launch() -> AppResult<()> {
 }
 
 pub fn run() -> AppResult<()> {
-    let config = ConfigManager::load()?;
+    let file = ConfigFile::locate()?;
+    let config = file.load()?;
 
     let window_icon = crate::icon::window_icon()?;
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Nightshade MP3 Settings")
+            .with_title("Acacia MP3 Settings")
             .with_inner_size([300.0, 600.0])
             .with_min_inner_size([300.0, 600.0])
             .with_icon(window_icon),
@@ -36,21 +37,23 @@ pub fn run() -> AppResult<()> {
     };
 
     eframe::run_native(
-        "Nightshade MP3 Settings",
+        "Acacia MP3 Settings",
         options,
-        Box::new(move |_context| Ok(Box::new(SettingsApp::new(config)))),
+        Box::new(move |_context| Ok(Box::new(SettingsApp::new(file, config)))),
     )
     .map_err(|error| AppError::Message(error.to_string()))
 }
 
 struct SettingsApp {
+    file: ConfigFile,
     config: AppConfig,
     status: String,
 }
 
 impl SettingsApp {
-    fn new(config: AppConfig) -> Self {
+    fn new(file: ConfigFile, config: AppConfig) -> Self {
         Self {
+            file,
             config,
             status: String::new(),
         }
@@ -62,7 +65,7 @@ impl SettingsApp {
             return false;
         }
 
-        match ConfigManager::save(&self.config) {
+        match self.file.save(&self.config) {
             Ok(()) => {
                 self.status = "Configuration saved.".to_owned();
 
@@ -81,7 +84,7 @@ impl SettingsApp {
 impl eframe::App for SettingsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("Nightshade MP3");
+            ui.heading("Acacia MP3");
 
             ui.separator();
 

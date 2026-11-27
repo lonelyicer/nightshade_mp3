@@ -33,11 +33,11 @@ fn main() {
     <assemblyIdentity
         version="1.0.0.0"
         processorArchitecture="*"
-        name="Nightshade.NightshadeMp3"
+        name="Acacia.AcaciaMp3"
         type="win32"
     />
 
-    <description>Nightshade MP3</description>
+    <description>Acacia MP3</description>
 
     <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
         <security>

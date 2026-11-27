@@ -1,7 +1,4 @@
-use crate::{
-    error::{AppError, AppResult},
-    model::OscQueryConfig,
-};
+use crate::error::{AppError, AppResult};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use reqwest::Client;
 use serde::Deserialize;
@@ -28,29 +25,20 @@ struct HostInfo {
 }
 
 pub struct OscQueryClient {
-    config: OscQueryConfig,
     http: Client,
 }
 
 impl OscQueryClient {
-    pub fn new(config: OscQueryConfig) -> AppResult<Self> {
+    pub fn new() -> AppResult<Self> {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(1))
             .timeout(Duration::from_secs(2))
             .build()?;
 
-        Ok(Self { config, http })
+        Ok(Self { http })
     }
 
     pub async fn discover(&self, timeout: Duration) -> AppResult<Option<OscEndpoint>> {
-        if !self.config.enabled {
-            return Ok(None);
-        }
-
-        self.discover_mdns(timeout).await
-    }
-
-    async fn discover_mdns(&self, timeout: Duration) -> AppResult<Option<OscEndpoint>> {
         let daemon = ServiceDaemon::new().map_err(mdns_error)?;
 
         let receiver = daemon.browse(OSCQUERY_SERVICE).map_err(mdns_error)?;

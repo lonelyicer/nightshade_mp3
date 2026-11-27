@@ -1,15 +1,14 @@
 use crate::{
     error::{AppError, AppResult},
-    model::{OscConfig, ParameterConfig},
+    model::{FRAME_CELLS, OscConfig, ParameterConfig},
 };
 
 use rosc::{OscMessage, OscPacket, OscType, encoder};
 
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 
-const POINTER_PHASE_OFFSET: i32 = 32;
+const POINTER_PHASE_OFFSET: i32 = 64;
 const POINTER_PRIME_VALUE: i32 = 63;
-const MAX_SLOT_COUNT: usize = 31;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrameMode {
@@ -26,29 +25,6 @@ enum WritePhase {
     Ready,
 
     CharacterLatched { slot: usize, character: i32 },
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum WriteEvent {
-    Idle,
-
-    PointerPrimed,
-
-    CharacterSent {
-        slot: usize,
-        character: i32,
-    },
-
-    SlotCommitted {
-        slot: usize,
-        character: i32,
-    },
-
-    FrameCompleted {
-        slot: usize,
-        character: i32,
-        mode: FrameMode,
-    },
 }
 
 pub struct OscSender {
@@ -116,36 +92,20 @@ impl OscSender {
         }
 
         self.target = target;
-
-        self.reset_sync(self.committed.len())?;
-
-        Ok(true)
-    }
-
-    pub fn set_parameters(&mut self, parameters: &ParameterConfig) -> AppResult<bool> {
-        if self.pointer_parameter == parameters.pointer
-            && self.character_parameter == parameters.character
-        {
-            return Ok(false);
-        }
-
-        self.pointer_parameter = parameters.pointer.clone();
-
-        self.character_parameter = parameters.character.clone();
-
-        self.reset_sync(self.committed.len())?;
+        self.reset_sync();
 
         Ok(true)
     }
 
-    pub fn reset_sync(&mut self, slot_count: usize) -> AppResult<()> {
-        validate_slot_count(slot_count)?;
+    pub fn set_parameters(&mut self, parameters: &ParameterConfig) {
+        self.pointer_parameter.clone_from(&parameters.pointer);
+        self.character_parameter.clone_from(&parameters.character);
+        self.reset_sync();
+    }
 
-        self.committed = vec![i32::MIN; slot_count];
-
-        self.target_frame = vec![i32::MIN; slot_count];
-
-        self.pending_slots = Vec::with_capacity(slot_count);
+    pub fn reset_sync(&mut self) {
+        self.committed.fill(i32::MIN);
+        self.pending_slots.clear();
 
         self.pending_index = 0;
 
@@ -154,8 +114,6 @@ impl OscSender {
         self.phase = WritePhase::PrimePointer;
 
         self.last_pointer = None;
-
-        Ok(())
     }
 
     pub fn is_idle(&self) -> bool {
@@ -170,7 +128,9 @@ impl OscSender {
         }
 
         if frame.len() != self.committed.len() {
-            self.reset_sync(frame.len())?;
+            self.committed.resize(frame.len(), i32::MIN);
+            self.target_frame.resize(frame.len(), i32::MIN);
+            self.reset_sync();
 
             return Ok(false);
         }
@@ -206,11 +166,7 @@ impl OscSender {
         Ok(!self.pending_slots.is_empty())
     }
 
-    pub fn pending_count(&self) -> usize {
-        self.pending_slots.len().saturating_sub(self.pending_index)
-    }
-
-    pub fn tick(&mut self) -> AppResult<WriteEvent> {
+    pub fn tick(&mut self) -> AppResult<Option<FrameMode>> {
         match self.phase {
             WritePhase::PrimePointer => {
                 self.send_parameter(&self.pointer_parameter, POINTER_PRIME_VALUE)?;
@@ -219,12 +175,13 @@ impl OscSender {
 
                 self.phase = WritePhase::Ready;
 
-                Ok(WriteEvent::PointerPrimed)
+                tracing::trace!("OSC pointer primed");
+                Ok(None)
             }
 
             WritePhase::Ready => {
                 let Some(&slot) = self.pending_slots.get(self.pending_index) else {
-                    return Ok(WriteEvent::Idle);
+                    return Ok(None);
                 };
 
                 let character = self.target_frame[slot];
@@ -233,7 +190,8 @@ impl OscSender {
 
                 self.phase = WritePhase::CharacterLatched { slot, character };
 
-                Ok(WriteEvent::CharacterSent { slot, character })
+                tracing::trace!(slot, character, "OSC character sent");
+                Ok(None)
             }
 
             WritePhase::CharacterLatched { slot, character } => {
@@ -249,6 +207,7 @@ impl OscSender {
 
                 self.phase = WritePhase::Ready;
 
+                tracing::trace!(slot, character, pointer, "OSC slot committed");
                 if self.pending_index >= self.pending_slots.len() {
                     let mode = self.frame_mode;
 
@@ -256,13 +215,10 @@ impl OscSender {
                     self.pending_index = 0;
                     self.frame_mode = FrameMode::Delta;
 
-                    Ok(WriteEvent::FrameCompleted {
-                        slot,
-                        character,
-                        mode,
-                    })
+                    tracing::trace!(?mode, "Frozen display frame completed");
+                    Ok(Some(mode))
                 } else {
-                    Ok(WriteEvent::SlotCommitted { slot, character })
+                    Ok(None)
                 }
             }
         }
@@ -297,10 +253,10 @@ impl OscSender {
 }
 
 fn validate_slot_count(slot_count: usize) -> AppResult<()> {
-    if slot_count == 0 || slot_count > MAX_SLOT_COUNT {
+    if slot_count == 0 || slot_count > FRAME_CELLS {
         return Err(AppError::Message(format!(
             "The pointer protocol supports 1 to \
-                     {MAX_SLOT_COUNT} slots, but \
+                     {FRAME_CELLS} slots, but \
                      {slot_count} were requested."
         )));
     }

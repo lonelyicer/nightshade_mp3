@@ -2,310 +2,243 @@ use crate::{
     error::{AppError, AppResult},
     model::{MediaInfo, MediaState},
 };
-
-use gsmtc::{ManagerEvent, PlaybackStatus, SessionManager, SessionModel, SessionUpdateEvent};
-
-use std::{
-    collections::HashMap,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::{sync::watch, time};
+use windows::{
+    Media::Control::{
+        GlobalSystemMediaTransportControlsSession as Session,
+        GlobalSystemMediaTransportControlsSessionManager as Manager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+    },
+    core::RuntimeType,
 };
+use windows_future::IAsyncOperation;
 
-use tokio::sync::{mpsc, watch};
-
-const WINDOWS_TICKS_PER_SECOND: f64 = 10_000_000.0;
-
-const RESTART_DELAY: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const READ_TIMEOUT: Duration = Duration::from_secs(3);
+const TICKS_PER_SECOND: f64 = 10_000_000.0;
+const UNIX_EPOCH_FILETIME_MS: i64 = 11_644_473_600_000;
 
 pub struct MediaWatcher;
-
-struct SessionMessage {
-    session_id: usize,
-    model: SessionModel,
-}
 
 impl MediaWatcher {
     pub fn start() -> watch::Receiver<MediaState> {
         let (sender, receiver) = watch::channel(MediaState::default());
-
         tokio::spawn(async move {
+            let mut manager = None;
+            let mut retrying = false;
             loop {
-                if let Err(error) = run_media_manager(sender.clone()).await {
-                    tracing::warn!(
-                        error = %error,
-                        "Media manager stopped"
-                    );
+                // One reader and one publisher. Even if a player misses a change
+                // notification or replaces its session, the next poll reads it afresh.
+                let result = tokio::select! {
+                    _ = sender.closed() => return,
+                    result = snapshot(&mut manager) => result,
+                };
+                match result {
+                    Ok(info) => {
+                        publish(&sender, info);
+                        retrying = false;
+                    }
+                    Err(error) => {
+                        // Allow a transient error during handover, but don't leave a
+                        // dead session on screen indefinitely. Reacquire on next poll.
+                        manager = None;
+                        if retrying {
+                            publish(&sender, MediaInfo::default());
+                        } else {
+                            tracing::warn!(%error, "Could not read Windows media; retrying");
+                        }
+                        retrying = true;
+                    }
                 }
-
-                let _ = sender.send(MediaState::default());
-
-                tokio::time::sleep(RESTART_DELAY).await;
+                time::sleep(POLL_INTERVAL).await;
             }
         });
-
         receiver
     }
 }
 
-async fn run_media_manager(sender: watch::Sender<MediaState>) -> AppResult<()> {
-    let mut manager_events = SessionManager::create().await.map_err(|error| {
-        AppError::Message(format!(
-            "Could not create the GSMTC session manager: {error}"
-        ))
-    })?;
-
-    let (session_sender, mut session_receiver) = mpsc::unbounded_channel::<SessionMessage>();
-
-    let mut sessions = HashMap::<usize, SessionModel>::new();
-
-    let mut current_session = None::<usize>;
-
-    loop {
-        tokio::select! {
-            manager_event =
-                manager_events.recv() =>
-            {
-                let Some(manager_event) =
-                    manager_event
-                else {
-                    return Err(
-                        AppError::Message(
-                            "The GSMTC manager event stream ended."
-                                .to_owned(),
-                        ),
-                    );
-                };
-
-                match manager_event {
-                    ManagerEvent::SessionCreated {
-                        session_id,
-                        mut rx,
-                        source,
-                    } => {
-                        tracing::debug!(
-                            session_id,
-                            source = %source,
-                            "Media session created"
-                        );
-
-                        let session_sender =
-                            session_sender.clone();
-
-                        tokio::spawn(async move {
-                            while let Some(event) =
-                                rx.recv().await
-                            {
-                                let model =
-                                    match event {
-                                        SessionUpdateEvent::Model(
-                                            model,
-                                        ) => model,
-
-                                        SessionUpdateEvent::Media(
-                                            model,
-                                            _image,
-                                        ) => model,
-                                    };
-
-                                if session_sender
-                                    .send(
-                                        SessionMessage {
-                                            session_id,
-                                            model,
-                                        },
-                                    )
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                        });
-                    }
-
-                    ManagerEvent::SessionRemoved {
-                        session_id,
-                    } => {
-                        sessions.remove(
-                            &session_id,
-                        );
-
-                        if current_session
-                            == Some(session_id)
-                        {
-                            current_session =
-                                None;
-                        }
-
-                        publish_state(
-                            &sender,
-                            &sessions,
-                            current_session,
-                        );
-                    }
-
-                    ManagerEvent::CurrentSessionChanged {
-                        session_id,
-                    } => {
-                        current_session =
-                            session_id;
-
-                        publish_state(
-                            &sender,
-                            &sessions,
-                            current_session,
-                        );
-                    }
-                }
-            }
-
-            session_message =
-                session_receiver.recv() =>
-            {
-                let Some(session_message) =
-                    session_message
-                else {
-                    return Err(
-                        AppError::Message(
-                            "The GSMTC session update stream ended."
-                                .to_owned(),
-                        ),
-                    );
-                };
-
-                sessions.insert(
-                    session_message.session_id,
-                    session_message.model,
-                );
-
-                publish_state(
-                    &sender,
-                    &sessions,
-                    current_session,
-                );
-            }
+fn publish(sender: &watch::Sender<MediaState>, info: MediaInfo) {
+    sender.send_if_modified(|state| {
+        // Some players do not update the timeline timestamp. Re-anchoring an
+        // identical position every poll would keep the displayed clock at zero.
+        if state.info == info {
+            return false;
         }
-    }
+        tracing::debug!(title = %info.title, artist = %info.artist, position = info.position,
+            duration = info.duration, playing = info.playing, "Media state updated");
+        state.update(info);
+        true
+    });
 }
 
-fn publish_state(
-    sender: &watch::Sender<MediaState>,
-    sessions: &HashMap<usize, SessionModel>,
-    current_session: Option<usize>,
-) {
-    let info = select_session(sessions, current_session)
-        .map(session_to_media_info)
-        .unwrap_or_default();
-
-    tracing::debug!(
-        title = %info.title,
-        artist = %info.artist,
-        position = info.position,
-        duration = info.duration,
-        playing = info.playing,
-        "Media state updated"
-    );
-
-    let mut state = MediaState::default();
-
-    state.update(info);
-
-    let _ = sender.send(state);
-}
-
-fn select_session<'a>(
-    sessions: &'a HashMap<usize, SessionModel>,
-    current_session: Option<usize>,
-) -> Option<&'a SessionModel> {
-    if let Some(session_id) = current_session {
-        if let Some(session) = sessions.get(&session_id) {
-            if has_media(session) {
-                return Some(session);
-            }
-        }
-    }
-
-    sessions
-        .values()
-        .find(|session| has_media(session) && is_playing(session))
-        .or_else(|| sessions.values().find(|session| has_media(session)))
-}
-
-fn has_media(session: &SessionModel) -> bool {
-    session
-        .media
-        .as_ref()
-        .is_some_and(|media| !media.title.trim().is_empty() || !media.artist.trim().is_empty())
-}
-
-fn is_playing(session: &SessionModel) -> bool {
-    session
-        .playback
-        .as_ref()
-        .is_some_and(|playback| playback.status == PlaybackStatus::Playing)
-}
-
-fn session_to_media_info(session: &SessionModel) -> MediaInfo {
-    let Some(media) = session.media.as_ref() else {
-        return MediaInfo::default();
+async fn snapshot(manager: &mut Option<Manager>) -> AppResult<MediaInfo> {
+    let manager = match manager {
+        Some(manager) => manager,
+        None => manager.insert(finish_read(Manager::RequestAsync()?, READ_TIMEOUT).await?),
     };
-
-    let playing = is_playing(session);
-
-    let (position, duration) = timeline_to_seconds(session, playing);
-
-    MediaInfo {
-        title: media.title.trim().to_owned(),
-
-        artist: media.artist.trim().to_owned(),
-
-        position,
-
-        duration,
-
-        playing,
-    }
+    first_available(candidates(manager)?, read_session).await
 }
 
-fn timeline_to_seconds(session: &SessionModel, playing: bool) -> (f64, f64) {
-    let Some(timeline) = session.timeline.as_ref() else {
-        return (0.0, 0.0);
-    };
+struct Candidate<T> {
+    session: T,
+    current: bool,
+    playing: bool,
+    rate: f64,
+}
 
-    let duration_ticks = timeline.end.saturating_sub(timeline.start).max(0);
-
-    let position_ticks = timeline.position.saturating_sub(timeline.start).max(0);
-
-    let duration = duration_ticks as f64 / WINDOWS_TICKS_PER_SECOND;
-
-    let mut position = position_ticks as f64 / WINDOWS_TICKS_PER_SECOND;
-
-    if playing && timeline.last_updated_at_ms > 0 {
-        let elapsed_milliseconds = unix_time_milliseconds()
-            .saturating_sub(timeline.last_updated_at_ms)
-            .max(0);
-
-        let playback_rate = session
-            .playback
-            .as_ref()
-            .map(|playback| playback.rate)
-            .filter(|rate| rate.is_finite() && *rate > 0.0)
+fn candidates(manager: &Manager) -> AppResult<Vec<Candidate<Session>>> {
+    let current = manager.GetCurrentSession().ok(); // Can be null when nothing is playing.
+    let sessions = manager.GetSessions()?;
+    let mut candidates = Vec::new();
+    for index in 0..sessions.Size()? {
+        let session = sessions.GetAt(index)?;
+        let playback = session.GetPlaybackInfo().ok();
+        let playing =
+            playback.as_ref().and_then(|p| p.PlaybackStatus().ok()) == Some(Status::Playing);
+        let rate = playback
+            .and_then(|p| p.PlaybackRate().and_then(|r| r.Value()).ok())
+            .filter(|r| r.is_finite() && *r > 0.0)
             .unwrap_or(1.0);
-
-        position += elapsed_milliseconds as f64 / 1000.0 * playback_rate;
+        candidates.push(Candidate {
+            current: current.as_ref() == Some(&session),
+            session,
+            playing,
+            rate,
+        });
     }
-
-    if duration > 0.0 {
-        position = position.clamp(0.0, duration);
-    } else {
-        position = position.max(0.0);
-    }
-
-    (position, duration)
+    Ok(candidates)
 }
 
-fn unix_time_milliseconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
-        .unwrap_or_default()
+async fn first_available<T, F: Future<Output = AppResult<MediaInfo>>>(
+    mut candidates: Vec<Candidate<T>>,
+    read: impl Fn(Candidate<T>) -> F,
+) -> AppResult<MediaInfo> {
+    // Current wins ties, but a paused old session must not hide a playing one.
+    candidates.sort_by_key(|c| (!c.playing, !c.current));
+    let mut last_error = None;
+    for candidate in candidates {
+        match read(candidate).await {
+            Ok(info) if info.is_available() => return Ok(info),
+            Ok(_) => (),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    last_error.map_or_else(|| Ok(MediaInfo::default()), Err)
+}
+
+async fn finish_read<T: RuntimeType>(
+    operation: IAsyncOperation<T>,
+    timeout: Duration,
+) -> AppResult<T> {
+    match time::timeout(timeout, operation.clone()).await {
+        Ok(result) => Ok(result?),
+        Err(_) => {
+            let _ = operation.Cancel();
+            Err(AppError::Message("Windows media read timed out".into()))
+        }
+    }
+}
+
+async fn read_session(candidate: Candidate<Session>) -> AppResult<MediaInfo> {
+    let session = candidate.session;
+    // Album art isn't displayed. Never block publishing a title on a thumbnail read.
+    let properties = finish_read(session.TryGetMediaPropertiesAsync()?, READ_TIMEOUT).await?;
+    let (position, duration) =
+        timeline(&session, candidate.playing, candidate.rate).unwrap_or_default();
+    Ok(MediaInfo {
+        title: properties.Title()?.to_string().trim().to_owned(),
+        artist: properties.Artist()?.to_string().trim().to_owned(),
+        position,
+        duration,
+        playing: candidate.playing,
+    })
+}
+
+fn timeline(session: &Session, playing: bool, rate: f64) -> windows::core::Result<(f64, f64)> {
+    let timeline = session.GetTimelineProperties()?;
+    let start = timeline.StartTime()?.Duration;
+    let duration =
+        timeline.EndTime()?.Duration.saturating_sub(start).max(0) as f64 / TICKS_PER_SECOND;
+    let mut position =
+        timeline.Position()?.Duration.saturating_sub(start).max(0) as f64 / TICKS_PER_SECOND;
+    if playing && let Ok(updated) = timeline.LastUpdatedTime() {
+        let updated_ms = (updated.UniversalTime / 10_000).saturating_sub(UNIX_EPOCH_FILETIME_MS);
+        if updated_ms > 0
+            && let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH)
+        {
+            position += now.as_millis().saturating_sub(updated_ms as u128) as f64 / 1000.0 * rate;
+        }
+    }
+    if duration > 0.0 {
+        position = position.min(duration);
+    }
+    Ok((position, duration))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(title: &'static str, playing: bool, current: bool) -> Candidate<&'static str> {
+        Candidate {
+            session: title,
+            playing,
+            current,
+            rate: 1.0,
+        }
+    }
+
+    async fn read(candidate: Candidate<&str>) -> AppResult<MediaInfo> {
+        Ok(MediaInfo {
+            title: candidate.session.into(),
+            playing: candidate.playing,
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn active_session_replaces_paused_current_and_does_not_survive_removal() {
+        let old = || session("old", false, true);
+        let new = || session("new", true, false);
+        assert_eq!(
+            first_available(vec![old(), new()], read)
+                .await
+                .unwrap()
+                .title,
+            "new"
+        );
+        assert_eq!(
+            first_available(vec![old()], read).await.unwrap().title,
+            "old"
+        );
+        assert!(!first_available(vec![], read).await.unwrap().is_available());
+    }
+
+    #[tokio::test]
+    async fn a_hung_read_cannot_publish_after_the_next_snapshot() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let slow = IAsyncOperation::<i32>::spawn(move || {
+            let _ = wait.recv();
+            Ok(1)
+        });
+        assert!(finish_read(slow, Duration::from_millis(10)).await.is_err());
+        let new = IAsyncOperation::ready(Ok(2));
+        assert_eq!(finish_read(new, READ_TIMEOUT).await.unwrap(), 2);
+        let _ = release.send(());
+    }
+
+    #[test]
+    fn unchanged_snapshot_does_not_restart_progress_clock() {
+        let (tx, rx) = watch::channel(MediaState::default());
+        let info = MediaInfo {
+            title: "A".into(),
+            playing: true,
+            ..Default::default()
+        };
+        publish(&tx, info.clone());
+        let anchor = rx.borrow().updated_at;
+        publish(&tx, info);
+        assert_eq!(rx.borrow().updated_at, anchor);
+    }
 }

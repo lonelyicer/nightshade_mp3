@@ -82,7 +82,7 @@ pub fn run(runtime_sender: UnboundedSender<RuntimeCommand>) -> AppResult<()> {
                 };
 
                 match TrayIconBuilder::new()
-                    .with_tooltip("Nightshade MP3")
+                    .with_tooltip("Acacia MP3")
                     .with_icon(icon)
                     .with_menu(Box::new(menu))
                     .build()
